@@ -1,5 +1,8 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import { createApp } from '../src/app';
 import { RoomRegistry, ROOM_TTL_MS, type Conn } from '../src/rooms';
@@ -166,6 +169,52 @@ describe('server', () => {
     });
     expect(steal.status).toBe(403);
     expect((await fetch(`http://${base}/api/saves/ABCDEF`)).status).toBe(404);
+  });
+});
+
+describe('static files', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-static-'));
+  const script = 'console.log("wuerfel");\n'.repeat(500);
+  writeFileSync(join(dir, 'app.js'), script);
+  writeFileSync(join(dir, 'tiny.js'), 'let a;');
+  writeFileSync(join(dir, 'clip.mp3'), Buffer.alloc(4096));
+  let app: ReturnType<typeof createApp>;
+  let base: string;
+  beforeEach(async () => {
+    app = createApp({ saves: new MemorySaveStore(), staticDir: dir });
+    await new Promise<void>((r) => app.server.listen(0, '127.0.0.1', () => r()));
+    base = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`;
+  });
+  afterEach(() => app.close());
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  const get = (path: string, acceptEncoding: string) => fetch(base + path, { headers: { 'accept-encoding': acceptEncoding } });
+
+  it.each(['br', 'gzip'])('serves scripts with %s and the original content', async (encoding) => {
+    for (let i = 0; i < 2; i++) {
+      const res = await get('/app.js', `deflate, ${encoding}`);
+      expect(res.headers.get('content-encoding')).toBe(encoding);
+      expect(res.headers.get('vary')).toBe('accept-encoding');
+      expect(Number(res.headers.get('content-length'))).toBeLessThan(script.length);
+      expect(await res.text()).toBe(script);
+    }
+  });
+
+  it('prefers brotli and respects q=0', async () => {
+    expect((await get('/app.js', 'gzip, br')).headers.get('content-encoding')).toBe('br');
+    expect((await get('/app.js', 'br;q=0, gzip')).headers.get('content-encoding')).toBe('gzip');
+  });
+
+  it('sends plain bytes without a supported encoding', async () => {
+    const res = await get('/app.js', 'identity');
+    expect(res.headers.get('content-encoding')).toBeNull();
+    expect(res.headers.get('content-length')).toBe(String(script.length));
+    expect(await res.text()).toBe(script);
+  });
+
+  it('skips tiny files and formats that are already compressed', async () => {
+    expect((await get('/tiny.js', 'br')).headers.get('content-encoding')).toBeNull();
+    expect((await get('/clip.mp3', 'br')).headers.get('content-encoding')).toBeNull();
   });
 });
 

@@ -7,6 +7,18 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <title>Würfel-Bande – Controller</title>
     <link rel="icon" href="/favicon.svg" />
+    <style>
+      /* Visible until the bundle has filled #app */
+      #app:empty::before {
+        content: 'Würfel-Bande lädt …';
+        position: fixed;
+        inset: 0;
+        display: grid;
+        place-items: center;
+        font: 700 20px system-ui, sans-serif;
+        color: #3b3f63;
+      }
+    </style>
   </head>
   <body class="play">
     <div id="app"></div>

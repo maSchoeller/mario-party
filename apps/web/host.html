@@ -5,6 +5,18 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Würfel-Bande – TV</title>
     <link rel="icon" href="/favicon.svg" />
+    <style>
+      /* Visible until the bundle has filled #ui */
+      #ui:empty::before {
+        content: 'Würfel-Bande lädt …';
+        position: fixed;
+        inset: 0;
+        display: grid;
+        place-items: center;
+        font: 700 24px system-ui, sans-serif;
+        color: #3b3f63;
+      }
+    </style>
   </head>
   <body class="host">
     <canvas id="scene"></canvas>
