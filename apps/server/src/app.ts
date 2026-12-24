@@ -1,9 +1,11 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { networkInterfaces } from 'node:os';
 import { extname, join, normalize } from 'node:path';
+import { promisify } from 'node:util';
+import { brotliCompress, constants as zlibConstants, gzip } from 'node:zlib';
 import { BALANCE, isValidCode, normalizeCode, randomCode, type ClientToServer } from '@wb/shared';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { KeyedLimiter, TokenBucket } from './ratelimit';
@@ -40,6 +42,29 @@ const MIME: Record<string, string> = {
   '.ico': 'image/x-icon',
   '.webmanifest': 'application/manifest+json',
 };
+const COMPRESSIBLE = new Set(['.html', '.js', '.css', '.json', '.svg', '.wasm', '.glb', '.webmanifest']);
+const MIN_COMPRESS_BYTES = 1024;
+const gzipAsync = promisify(gzip);
+const brotliAsync = promisify(brotliCompress);
+
+type Encoding = 'br' | 'gzip';
+
+function pickEncoding(header: string | string[] | undefined): Encoding | null {
+  const accepted = (Array.isArray(header) ? header.join(',') : (header ?? ''))
+    .split(',')
+    .map((part) => part.trim().toLowerCase())
+    .filter((part) => !/;\s*q=0(\.0*)?$/.test(part))
+    .map((part) => part.split(';')[0].trim());
+  if (accepted.includes('br')) return 'br';
+  if (accepted.includes('gzip')) return 'gzip';
+  return null;
+}
+
+function compress(data: Buffer, encoding: Encoding): Promise<Buffer> {
+  // Quality 5: the first request for the 7 MB bundle must not wait on maximum brotli (~20 s).
+  if (encoding === 'br') return brotliAsync(data, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 5 } });
+  return gzipAsync(data);
+}
 
 export function lanAddresses(): string[] {
   const out: string[] = [];
@@ -61,6 +86,7 @@ export function createApp(opts: AppOptions) {
   const roomLimiter = new KeyedLimiter(opts.roomRate?.capacity ?? 10, opts.roomRate?.perSec ?? 10 / 600, now);
   const saveLimiter = new KeyedLimiter(60, 1, now);
   const msgRate = opts.msgRate ?? { capacity: 200, perSec: 100 };
+  const compressed = new Map<string, Promise<Buffer>>();
 
   const server: Server = createServer((req, res) => {
     handleHttp(req, res).catch((err) => {
@@ -141,10 +167,20 @@ export function createApp(opts: AppOptions) {
       }
     }
     if (path.startsWith('/api/')) return json(res, 404, { error: 'not_found' });
-    return serveStatic(path, res);
+    return serveStatic(path, req, res);
   }
 
-  async function serveStatic(path: string, res: ServerResponse) {
+  function compressedBody(file: string, mtimeMs: number, data: Buffer, encoding: Encoding): Promise<Buffer> {
+    const key = `${file}:${mtimeMs}:${encoding}`;
+    let body = compressed.get(key);
+    if (!body) {
+      body = compress(data, encoding);
+      compressed.set(key, body);
+    }
+    return body;
+  }
+
+  async function serveStatic(path: string, req: IncomingMessage, res: ServerResponse) {
     const dir = opts.staticDir;
     if (!dir || !existsSync(dir)) {
       res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
@@ -161,11 +197,22 @@ export function createApp(opts: AppOptions) {
     try {
       const data = await readFile(file);
       const ext = extname(file);
-      res.writeHead(200, {
+      const headers: Record<string, string> = {
         'content-type': MIME[ext] ?? 'application/octet-stream',
         'cache-control': rel.includes('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache',
-      });
-      res.end(data);
+      };
+      let body: Buffer = data;
+      if (COMPRESSIBLE.has(ext) && data.length >= MIN_COMPRESS_BYTES) {
+        headers.vary = 'accept-encoding';
+        const encoding = pickEncoding(req.headers['accept-encoding']);
+        if (encoding) {
+          body = await compressedBody(file, (await stat(file)).mtimeMs, data, encoding);
+          headers['content-encoding'] = encoding;
+        }
+      }
+      headers['content-length'] = String(body.length);
+      res.writeHead(200, headers);
+      res.end(body);
     } catch {
       res.writeHead(404, { 'content-type': 'text/plain' }).end('not found');
     }
